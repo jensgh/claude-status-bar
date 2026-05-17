@@ -5,23 +5,11 @@ subscription usage. The icon shows your **current 5-hour session
 percentage**; click it for a menu with weekly usage, both reset times, and
 Anthropic service status.
 
-```
-┌─────────────────────────────────────────┐
-│ 5h session: 42%                         │
-│   resets in 2h 17m (Sun 14:50)          │
-│ 7d weekly: 18%                          │
-│   resets in 2d 16h (Wed 02:00)          │
-│ ─────────────────────────────────────── │
-│ status.anthropic.com: ✓ All Systems …   │   ← click opens status page
-│ ─────────────────────────────────────── │
-│ Updated: 10:31:04                       │
-│ ─────────────────────────────────────── │
-│ Refresh now                             │
-│ ☑ Start on login                        │
-│ Open config…                            │
-│ Quit                                    │
-└─────────────────────────────────────────┘
-```
+<p align="center">
+  <img src="docs/screenshot.png" alt="Claude Status Bar tray icon and open menu" width="380">
+</p>
+
+Click the `status.anthropic.com:` row to open the live status page.
 
 ## What it does
 
