@@ -22,40 +22,45 @@ die() { printf '\033[1;31mxx\033[0m  %s\n' "$*" >&2; exit 1; }
 [[ -f "$SRC" ]] || die "Cannot find $SRC. Run install.sh from the repo dir."
 
 # ---- 1. System packages -----------------------------------------------------
-need_apt_install=()
+# One python3 invocation probes everything and prints space-separated apt
+# package names for whatever is missing (empty output = all present).
+mapfile -t need_apt_install < <(python3 - <<'PY'
+missing = []
+def probe(import_stmt, apt_pkg):
+    try:
+        exec(import_stmt, {})
+    except Exception:
+        missing.append(apt_pkg)
 
-if ! python3 -c "import gi" 2>/dev/null; then
-  need_apt_install+=("python3-gi")
-fi
-if ! python3 -c "import gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk" 2>/dev/null; then
-  need_apt_install+=("gir1.2-gtk-3.0")
-fi
-if ! python3 -c "import requests" 2>/dev/null; then
-  need_apt_install+=("python3-requests")
-fi
+probe("import gi", "python3-gi")
+probe("import gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk",
+      "gir1.2-gtk-3.0")
+probe("import requests", "python3-requests")
 
-# AppIndicator: prefer Ayatana, fall back to legacy.
-have_indicator=0
-if python3 -c "import gi; gi.require_version('AyatanaAppIndicator3','0.1'); from gi.repository import AyatanaAppIndicator3" 2>/dev/null; then
-  have_indicator=1
-elif python3 -c "import gi; gi.require_version('AppIndicator3','0.1'); from gi.repository import AppIndicator3" 2>/dev/null; then
-  have_indicator=1
-fi
-if [[ $have_indicator -eq 0 ]]; then
-  need_apt_install+=("gir1.2-ayatanaappindicator3-0.1")
-fi
+# AppIndicator: Ayatana preferred, legacy acceptable.
+try:
+    import gi
+    try:
+        gi.require_version("AyatanaAppIndicator3", "0.1")
+        from gi.repository import AyatanaAppIndicator3  # noqa: F401
+    except Exception:
+        gi.require_version("AppIndicator3", "0.1")
+        from gi.repository import AppIndicator3  # noqa: F401
+except Exception:
+    missing.append("gir1.2-ayatanaappindicator3-0.1")
+
+print("\n".join(missing))
+PY
+)
+# mapfile leaves a single empty element when the heredoc emits no lines; drop it.
+[[ ${#need_apt_install[@]} -eq 1 && -z "${need_apt_install[0]}" ]] && need_apt_install=()
 
 run_root() {
-  # Try sudo first; if no TTY, fall back to pkexec (GUI password dialog).
-  if sudo -n true 2>/dev/null; then
-    sudo "$@"
-  elif [[ -t 0 ]] && command -v sudo >/dev/null; then
+  if sudo -n true 2>/dev/null || [[ -t 0 ]]; then
     sudo "$@"
   elif command -v pkexec >/dev/null; then
     say "No terminal for sudo; using pkexec (a graphical password dialog will appear)."
     pkexec "$@"
-  elif command -v sudo >/dev/null; then
-    sudo "$@"
   else
     die "Neither sudo nor pkexec is available."
   fi

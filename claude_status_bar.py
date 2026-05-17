@@ -2,8 +2,10 @@
 """Ubuntu tray indicator showing Claude Code 5h / 7d usage and Anthropic status."""
 import json
 import os
+import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,7 +17,7 @@ try:
     from gi.repository import AyatanaAppIndicator3 as AppIndicator3
 except (ValueError, ImportError):
     gi.require_version("AppIndicator3", "0.1")
-    from gi.repository import AppIndicator3  # noqa: F401  (re-imported alias)
+    from gi.repository import AppIndicator3
 
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk  # noqa: E402
@@ -28,6 +30,8 @@ AUTOSTART_FILE = Path.home() / ".config" / "autostart" / f"{APP_ID}.desktop"
 DEFAULT_CREDS = Path.home() / ".claude" / ".credentials.json"
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 STATUS_URL = "https://status.anthropic.com/api/v2/status.json"
+STATUS_PAGE_URL = "https://status.anthropic.com/"
+OAUTH_BETA = "oauth-2025-04-20"
 
 DEFAULTS = {
     "refresh_seconds": 300,
@@ -42,6 +46,8 @@ ICON_SVG = """<?xml version="1.0" encoding="UTF-8"?>
         font-size="14" font-weight="bold" fill="#ffffff">C</text>
 </svg>
 """
+
+SESSION = requests.Session()
 
 
 def load_config() -> dict:
@@ -68,18 +74,17 @@ def ensure_assets() -> None:
 
 
 def read_access_token(creds_path: str) -> str:
-    with open(creds_path) as f:
-        return json.load(f)["claudeAiOauth"]["accessToken"]
+    return json.loads(Path(creds_path).read_text())["claudeAiOauth"]["accessToken"]
 
 
 def fetch_usage(creds_path: str) -> dict:
     token = read_access_token(creds_path)
-    r = requests.get(
+    r = SESSION.get(
         USAGE_URL,
         headers={
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
-            "anthropic-beta": "oauth-2025-04-20",
+            "anthropic-beta": OAUTH_BETA,
         },
         timeout=15,
     )
@@ -88,7 +93,7 @@ def fetch_usage(creds_path: str) -> dict:
 
 
 def fetch_status() -> dict:
-    r = requests.get(STATUS_URL, timeout=15)
+    r = SESSION.get(STATUS_URL, timeout=15)
     r.raise_for_status()
     return r.json()
 
@@ -122,22 +127,28 @@ def local_time(then) -> str:
     return then.astimezone().strftime("%a %H:%M")
 
 
+def open_uri(uri: str) -> None:
+    subprocess.Popen(
+        ["xdg-open", uri],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
 class Indicator:
     def __init__(self):
         ensure_assets()
         self.config = load_config()
         self.last_usage = None
         self.last_status = None
-        self.last_error = None
         self._timeout_id = None
-        self._current_interval = None
 
         self.ind = AppIndicator3.Indicator.new(
             APP_ID,
             str(ICON_FILE),
             AppIndicator3.IndicatorCategory.APPLICATION_STATUS,
         )
-        self.ind.set_icon_full(str(ICON_FILE), "Claude Code usage")
         self.ind.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
         self.ind.set_title("Claude Code usage")
 
@@ -147,10 +158,7 @@ class Indicator:
         self.item_7d = Gtk.MenuItem(label="7d weekly: …")
         self.item_7d_reset = Gtk.MenuItem(label="  resets …")
         self.item_status = Gtk.MenuItem(label="status.anthropic.com: …")
-        self.item_status.connect(
-            "activate",
-            lambda _: os.system("xdg-open https://status.anthropic.com/ >/dev/null 2>&1 &"),
-        )
+        self.item_status.connect("activate", lambda _: open_uri(STATUS_PAGE_URL))
         self.item_updated = Gtk.MenuItem(label="Updated: never")
 
         item_refresh = Gtk.MenuItem(label="Refresh now")
@@ -189,12 +197,9 @@ class Indicator:
 
     def _schedule_refresh(self) -> None:
         interval = max(30, int(self.config.get("refresh_seconds", 300)))
-        if self._timeout_id and self._current_interval == interval:
-            return
         if self._timeout_id:
             GLib.source_remove(self._timeout_id)
         self._timeout_id = GLib.timeout_add_seconds(interval, self._tick)
-        self._current_interval = interval
 
     def _tick(self) -> bool:
         self.config = load_config()
@@ -206,48 +211,50 @@ class Indicator:
         threading.Thread(target=self._refresh_worker, daemon=True).start()
 
     def _refresh_worker(self) -> None:
-        usage, status, err = None, None, None
-        try:
-            usage = fetch_usage(self.config["credentials_path"])
-        except Exception as e:
-            err = f"usage: {e}"
-        try:
-            status = fetch_status()
-        except Exception as e:
-            err = (err + " | " if err else "") + f"status: {e}"
+        creds = self.config["credentials_path"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_usage = pool.submit(fetch_usage, creds)
+            f_status = pool.submit(fetch_status)
+            usage, status, err = None, None, None
+            try:
+                usage = f_usage.result()
+            except Exception as e:
+                err = f"usage: {e}"
+            try:
+                status = f_status.result()
+            except Exception as e:
+                err = (err + " | " if err else "") + f"status: {e}"
         GLib.idle_add(self._apply, usage, status, err)
+
+    def _render_window(self, data, item, reset_item, label) -> None:
+        pct = float(data["utilization"])
+        reset = parse_iso(data.get("resets_at"))
+        item.set_label(f"{label}: {pct:.0f}%")
+        reset_item.set_label(
+            f"  resets in {humanize_until(reset)} ({local_time(reset)})"
+        )
 
     def _apply(self, usage, status, err) -> bool:
         if usage is not None:
             self.last_usage = usage
         if status is not None:
             self.last_status = status
-        self.last_error = err
 
         five = self.last_usage["five_hour"] if self.last_usage else None
         seven = self.last_usage["seven_day"] if self.last_usage else None
 
         if five:
             pct = float(five["utilization"])
-            reset = parse_iso(five.get("resets_at"))
-            label = f"{pct:.0f}%" if self.config.get("show_label", True) else ""
-            self.ind.set_label(label, "100%")
-            self.item_5h.set_label(f"5h session: {pct:.0f}%")
-            self.item_5h_reset.set_label(
-                f"  resets in {humanize_until(reset)} ({local_time(reset)})"
-            )
+            tray = f"{pct:.0f}%" if self.config.get("show_label", True) else ""
+            self.ind.set_label(tray, "100%")
+            self._render_window(five, self.item_5h, self.item_5h_reset, "5h session")
         elif err:
             self.ind.set_label("?", "?")
             self.item_5h.set_label("5h session: unavailable")
             self.item_5h_reset.set_label(f"  {err}")
 
         if seven:
-            pct = float(seven["utilization"])
-            reset = parse_iso(seven.get("resets_at"))
-            self.item_7d.set_label(f"7d weekly: {pct:.0f}%")
-            self.item_7d_reset.set_label(
-                f"  resets in {humanize_until(reset)} ({local_time(reset)})"
-            )
+            self._render_window(seven, self.item_7d, self.item_7d_reset, "7d weekly")
 
         if self.last_status:
             st = self.last_status.get("status", {})
@@ -259,7 +266,7 @@ class Indicator:
             self.item_status.set_label("status.anthropic.com: unavailable")
 
         self.item_updated.set_label(
-            f"Updated: {datetime.now().strftime('%H:%M:%S')}"
+            f"Updated: {datetime.now().astimezone().strftime('%H:%M:%S')}"
         )
         return False
 
@@ -271,7 +278,7 @@ class Indicator:
 
     def _install_autostart(self) -> None:
         AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
-        script = os.path.abspath(sys.argv[0])
+        script = str(Path(sys.argv[0]).resolve())
         AUTOSTART_FILE.write_text(
             "[Desktop Entry]\n"
             "Type=Application\n"
@@ -289,7 +296,7 @@ class Indicator:
 
     def _on_open_config(self, _) -> None:
         ensure_assets()
-        os.system(f"xdg-open {CONFIG_FILE} >/dev/null 2>&1 &")
+        open_uri(str(CONFIG_FILE))
 
 
 def main() -> None:
